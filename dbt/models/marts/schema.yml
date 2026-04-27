@@ -1,0 +1,39 @@
+version: 2
+
+models:
+  - name: mart_skill_trends
+    description: "Monthly skill demand with MoM growth"
+    columns:
+      - name: skill
+        tests: [not_null]
+      - name: month
+        tests: [not_null]
+      - name: posting_count
+        tests: [not_null]
+
+  - name: mart_company_hiring
+    description: "Monthly hiring activity per company"
+    columns:
+      - name: company
+        tests: [not_null]
+      - name: month
+        tests: [not_null]
+
+  - name: mart_salary_bands
+    description: "Salary percentiles per skill and experience level"
+    columns:
+      - name: skill_combination
+        tests: [not_null]
+      - name: experience_level
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['junior', 'mid', 'senior']
+
+  - name: mart_remote_trends
+    description: "Monthly remote work percentage and top remote skills"
+    columns:
+      - name: month
+        tests: [not_null, unique]
+      - name: remote_pct
+        tests: [not_null]

@@ -1,0 +1,25 @@
+version: 2
+
+models:
+  - name: dim_companies
+    columns:
+      - name: company_id
+        tests: [not_null, unique]
+      - name: name
+        tests: [not_null]
+
+  - name: dim_skills
+    columns:
+      - name: skill_id
+        tests: [not_null, unique]
+      - name: skill_name
+        tests: [not_null]
+      - name: category
+        tests:
+          - accepted_values:
+              values: ['language', 'framework', 'cloud', 'tool']
+
+  - name: dim_locations
+    columns:
+      - name: location_id
+        tests: [not_null, unique]

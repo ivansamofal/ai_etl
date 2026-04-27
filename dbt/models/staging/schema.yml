@@ -1,0 +1,43 @@
+version: 2
+
+sources:
+  - name: job_market_raw
+    database: job_market
+    schema: job_market
+    tables:
+      - name: stg_postings
+      - name: stg_skills
+
+models:
+  - name: stg_postings
+    description: "Cleaned and deduplicated job postings"
+    columns:
+      - name: id
+        description: "Unique posting ID (source-prefixed)"
+        tests:
+          - not_null
+          - unique
+      - name: title
+        tests:
+          - not_null
+      - name: company
+        tests:
+          - not_null
+      - name: posted_at
+        tests:
+          - not_null
+      - name: source
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['hh.ru', 'indeed', 'fixture']
+
+  - name: stg_skills
+    description: "Exploded skills: one row per (posting_id, skill)"
+    columns:
+      - name: posting_id
+        tests:
+          - not_null
+      - name: skill
+        tests:
+          - not_null

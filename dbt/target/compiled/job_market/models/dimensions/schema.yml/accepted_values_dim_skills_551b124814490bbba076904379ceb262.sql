@@ -1,0 +1,22 @@
+
+    
+    
+
+with all_values as (
+
+    select
+        category as value_field,
+        count(*) as n_records
+
+    from `job_market`.`dim_skills`
+    group by category
+
+)
+
+select *
+from all_values
+where value_field not in (
+    'language','framework','cloud','tool'
+)
+
+

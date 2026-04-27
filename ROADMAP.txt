@@ -1,0 +1,472 @@
+================================================================================
+  2-MONTH DEEP DIVE ROADMAP: RAG / DAG / ETL
+  Project: Job Market Intelligence Platform
+  Duration: 8 weeks | ~10-15 hrs/week
+================================================================================
+
+PHILOSOPHY
+----------
+Every week delivers a working improvement to THIS project — not toy examples.
+You learn by doing, then you understand why. Each week ends with something you
+can run, test, and see working in docker-compose.
+
+CURRENT STATE (baseline)
+-------------------------
+  ETL  : 4 linear DAGs (ingest -> transform -> dbt -> embed), Pandas dedup,
+          30-alias skill normalizer, ClickHouse stg/dim/fact/mart
+  DAG  : Basic PythonOperator, hardcoded schedule, no sensors, no branching
+  RAG  : Single-vector pgvector search + Ollama llama3.1:8b answer generation,
+          no retrieval evaluation, no conversation memory
+
+AFTER 8 WEEKS
+-------------
+  ETL  : Incremental loads, schema evolution, CDC-style upserts, full data
+          quality gate, dbt snapshots, MinIO raw storage
+  DAG  : TaskFlow API, dynamic task mapping, data-aware scheduling, custom
+          sensor, cross-DAG XCom, proper DAG testing
+  RAG  : Hybrid search (vector + BM25), re-ranking, HyDE, conversation memory,
+          RAGAS evaluation suite, streaming responses, agentic routing
+
+================================================================================
+WEEK 1 — ETL: Incremental Loads & Proper Upserts
+================================================================================
+
+GOAL: Replace full-refresh ingest with date-partitioned incremental logic
+      so re-running a DAG never duplicates data.
+
+WHAT YOU LEARN
+  - Idempotency in ETL: what it means and why it matters
+  - ClickHouse ReplacingMergeTree semantics (FINAL keyword, version column)
+  - Watermark pattern: "process only rows newer than last successful run"
+  - Airflow XCom: passing small values between tasks
+
+TASKS
+  1. Add a `last_successful_run` table to ClickHouse:
+       CREATE TABLE job_market.pipeline_watermarks
+       (source String, watermark DateTime) ENGINE = ReplacingMergeTree()
+       ORDER BY source;
+
+  2. In dag_ingest.py — read the watermark before fetching, pass it to clients
+     via XCom. HH client should add `date_from` param to API call.
+
+  3. In loader.py — add INSERT OR UPDATE logic using ClickHouse's
+     ReplacingMergeTree: insert rows normally, rely on FINAL on read.
+     Add `_version` column (epoch timestamp) to stg_postings.
+
+  4. Write the watermark back at end of successful transform task.
+
+  5. Test: run dag_ingest twice on the same day → stg_postings row count
+     must not grow.
+
+KEY CONCEPTS
+  - Idempotent vs at-least-once vs exactly-once delivery
+  - Why TRUNCATE+INSERT is dangerous in production
+  - ClickHouse FINAL: when to use it and its performance cost
+  - XCom: what it is, why to keep values small (< 48KB)
+
+DELIVERABLE
+  `dag_ingest.py` and `loader.py` updated. New `test_loader_idempotency.py`
+  unit test confirming duplicate inserts don't grow the table.
+
+================================================================================
+WEEK 2 — ETL: Data Quality Gate with Great Expectations
+================================================================================
+
+GOAL: Add a mandatory quality checkpoint between dag_transform and dag_dbt.
+      If data quality fails, the pipeline halts and Slack gets an alert.
+
+WHAT YOU LEARN
+  - Great Expectations: Expectations, Suites, Checkpoints, Data Docs
+  - Fail-fast pattern in pipelines: catch bad data before it poisons marts
+  - Separation of concerns: validation ≠ transformation
+  - How to test data pipelines (not just code)
+
+TASKS
+  1. Install Great Expectations, initialize in pipelines/great_expectations/
+     (`great_expectations init`)
+
+  2. Create an Expectation Suite for stg_postings:
+       - expect_column_to_exist: [id, title, company, source, posted_at]
+       - expect_column_values_to_not_be_null: id, title, source
+       - expect_column_values_to_be_in_set: source in [hh, indeed, linkedin]
+       - expect_column_values_to_be_between: salary_min >= 0
+       - expect_column_pair_values_a_to_be_greater_than_b:
+           salary_max > salary_min (where both not null)
+       - expect_table_row_count_to_be_between: min=1 (never empty batch)
+
+  3. Create a GE Checkpoint that reads from ClickHouse via SQLAlchemy
+     datasource.
+
+  4. Add `dag_quality.py` (runs at 09:30 UTC, between transform and dbt):
+     - Task 1: run checkpoint
+     - Task 2: on failure → post Slack webhook with failed expectations list
+     - Task 3: on success → write "quality_passed" XCom for dag_dbt sensor
+
+  5. Update dag_dbt.py to wait for quality XCom (see Week 3 for sensors).
+
+KEY CONCEPTS
+  - Expectation vs Validation vs Suite vs Checkpoint (GE terminology)
+  - Column-level vs table-level expectations
+  - Why you want data quality BEFORE transformation (garbage in, garbage out)
+  - Slack webhooks as a dead-simple alerting mechanism
+
+DELIVERABLE
+  `pipelines/great_expectations/` directory with suite + checkpoint.
+  `dags/dag_quality.py` with 3 tasks. Manual test: insert a row with
+  source='fake' and verify the pipeline halts.
+
+================================================================================
+WEEK 3 — DAG: TaskFlow API + Dynamic Task Mapping
+================================================================================
+
+GOAL: Rewrite dag_ingest.py using modern Airflow 2.x patterns. Eliminate
+      boilerplate, make tasks composable, and dynamically spawn one task
+      per data source.
+
+WHAT YOU LEARN
+  - TaskFlow API (@task decorator): how it differs from PythonOperator
+  - Dynamic task mapping: fan-out one template task over a list of inputs
+  - Task dependencies as data flow (not just execution order)
+  - Why modern Airflow is closer to a functional pipeline than a scheduler
+
+TASKS
+  1. Rewrite dag_ingest.py using @dag and @task decorators:
+       @dag(schedule="0 8 * * *", ...)
+       def ingest_pipeline():
+           @task
+           def get_watermark(source: str) -> datetime: ...
+
+           @task
+           def fetch_postings(source: str, since: datetime) -> list[dict]: ...
+
+           @task
+           def write_raw_to_minio(postings: list[dict], source: str) -> int: ...
+
+           sources = ["hh", "indeed", "linkedin"]
+           # dynamic mapping:
+           results = fetch_postings.partial().expand(source=sources)
+
+  2. Connect MinIO: write raw JSON to MinIO bucket `raw-postings/{source}/{date}.json`
+     instead of local disk. Use boto3 with the MinIO endpoint from config.
+     (MinIO is already running in docker-compose — just unused.)
+
+  3. Add @task_group for logical grouping: ingest_group and quality_group.
+
+  4. Run `airflow tasks test ingest_pipeline fetch_postings 2024-01-01`
+     to test individual tasks without running the whole DAG.
+
+KEY CONCEPTS
+  - @task vs PythonOperator: implicit XCom, cleaner dependencies
+  - Dynamic task mapping: expand() vs expand_kwargs()
+  - Task groups: visual organization in Airflow UI, not a runtime concept
+  - MinIO as S3: why raw data should live in object storage, not the filesystem
+
+DELIVERABLE
+  dag_ingest.py fully rewritten with TaskFlow API. MinIO bucket `raw-postings`
+  populated after a manual DAG run. Old raw/ directory no longer written to.
+
+================================================================================
+WEEK 4 — DAG: Sensors, Cross-DAG Dependencies & DAG Testing
+================================================================================
+
+GOAL: Replace hardcoded time offsets (08:00, 09:00, 10:00, 11:00) with
+      data-aware scheduling so each DAG starts only when its upstream
+      actually finished — not just because the clock says so.
+
+WHAT YOU LEARN
+  - Airflow Sensors: ExternalTaskSensor, S3KeySensor, custom sensors
+  - Data-aware scheduling (Dataset API, Airflow 2.4+)
+  - How to write proper DAG unit tests (no DB, no Airflow meta-DB)
+  - TriggerDagRunOperator as an alternative to sensors
+
+TASKS
+  1. Implement Dataset-based scheduling (Airflow 2.4+ approach):
+     - dag_ingest.py produces Dataset("minio://raw-postings/hh", ...)
+     - dag_transform.py is scheduled on those datasets (triggers when all land)
+     - Replace hardcoded time offsets with outlet/inlet declarations
+
+  2. Write a custom MinIO sensor in plugins/:
+       class MinioPartitionSensor(BaseSensorOperator):
+           # Polls MinIO every 60s for a key matching raw-postings/{source}/{date}
+           # Useful for re-processing historical dates
+
+  3. Write DAG unit tests in tests/unit/test_dags.py:
+       - Import the DAG module, assert task count and task IDs
+       - Assert no import errors across all DAGs
+       - Assert schedule_interval is correct
+       - Assert retries and timeout are set on each task
+       (This is the Airflow-recommended test pattern — no Airflow meta-DB needed)
+
+  4. Add `conftest.py` for tests with a mock Airflow context fixture.
+
+KEY CONCEPTS
+  - Sensor poke_interval vs timeout vs reschedule mode (memory implications)
+  - Dataset API: how Airflow tracks data assets, not just time
+  - Why time-based DAG chaining breaks when upstream is slow
+  - DAG unit testing: what to test vs what to leave to integration tests
+
+DELIVERABLE
+  All 4 DAGs use Dataset API for triggering. `plugins/minio_sensor.py` exists.
+  `tests/unit/test_dags.py` with 10+ assertions, runs with `pytest` only
+  (no docker needed).
+
+================================================================================
+WEEK 5 — RAG: Hybrid Search + Re-ranking
+================================================================================
+
+GOAL: Replace single-vector retrieval with hybrid search (dense + sparse)
+      and add a cross-encoder re-ranker. This is the most impactful single
+      RAG improvement — retrieval quality directly bounds answer quality.
+
+WHAT YOU LEARN
+  - Dense retrieval (pgvector cosine): what it captures (semantics)
+  - Sparse retrieval (BM25/TF-IDF): what it captures (exact keywords, rare terms)
+  - Reciprocal Rank Fusion (RRF): how to merge two ranked lists
+  - Cross-encoder re-ranking: why it's more accurate but slower than bi-encoder
+  - The Recall vs Precision tradeoff in retrieval
+
+TASKS
+  1. Add BM25 sparse index to PostgreSQL using `pg_trgm` extension +
+     a `tsvector` column on posting_embeddings:
+       ALTER TABLE posting_embeddings
+       ADD COLUMN ts_body tsvector
+       GENERATED ALWAYS AS (to_tsvector('english', summary_text)) STORED;
+       CREATE INDEX idx_ts_body ON posting_embeddings USING gin(ts_body);
+
+  2. Rewrite `api/rag/retriever.py`:
+     - dense_retrieve(query, k=20) → pgvector cosine similarity top-20
+     - sparse_retrieve(query, k=20) → PostgreSQL FTS plainto_tsquery top-20
+     - reciprocal_rank_fusion(dense_results, sparse_results, k=60) → top-10
+       (RRF formula: score = sum(1 / (rank + k)) for each doc across lists)
+
+  3. Add cross-encoder re-ranking using `sentence-transformers`:
+     Install: `sentence-transformers` (ms-marco-MiniLM-L-6-v2 model ~80MB)
+       rerank(query, candidates) → sorted by cross-encoder score → top-5
+
+  4. Expose a `/chat` query param: `retrieval_mode` (dense | sparse | hybrid)
+     so you can A/B test during development.
+
+  5. Add response time logging: log retrieval_mode, dense_time, sparse_time,
+     rerank_time, total_time per request.
+
+KEY CONCEPTS
+  - Why dense alone fails on exact skill names ("Kubernetes", "NLP")
+  - Why sparse alone fails on paraphrase queries
+  - RRF vs weighted linear combination: why RRF is more robust
+  - Cross-encoder vs bi-encoder: accuracy vs speed tradeoff
+
+DELIVERABLE
+  `retriever.py` rewritten with hybrid search. New `/chat?retrieval_mode=hybrid`
+  param. Test: query "kubernetes jobs" → hybrid should return k8s-tagged
+  postings that pure vector search misses.
+
+================================================================================
+WEEK 6 — RAG: HyDE + Conversation Memory + Streaming
+================================================================================
+
+GOAL: Add three user-facing RAG features: HyDE (better query embedding),
+      multi-turn conversation, and streaming responses so the UI feels
+      responsive.
+
+WHAT YOU LEARN
+  - HyDE (Hypothetical Document Embeddings): embed what an answer looks like,
+    not the question — dramatically improves retrieval for vague queries
+  - Conversation memory: how to give the LLM context across turns without
+    sending the full history every time
+  - Server-Sent Events (SSE): how streaming works at the HTTP level
+  - Token budgeting: why you can't just grow context forever
+
+TASKS
+  1. Implement HyDE in `api/rag/retriever.py`:
+     - Before dense retrieval, call Ollama to generate a hypothetical job
+       posting that would answer the user's question (1-2 sentences)
+     - Embed the hypothetical posting (not the original query)
+     - Use that embedding for pgvector search
+     - Fall back to original query embedding if Ollama call fails
+
+  2. Add conversation memory to POST /chat:
+     - Request body: add `session_id: str | None` and
+       `history: list[{role, content}] | None`
+     - Store session history in PostgreSQL table `chat_sessions`:
+         (session_id TEXT, messages JSONB, updated_at TIMESTAMP)
+     - Inject last 3 turns into the system prompt (sliding window)
+     - Implement token budget: truncate history if > 2000 tokens
+
+  3. Implement streaming via SSE on `/chat/stream`:
+     - Use FastAPI StreamingResponse with `text/event-stream` content type
+     - Ollama supports streaming: stream=True in llama-index Ollama client
+     - Emit `data: {token}\n\n` for each token, then `data: [DONE]\n\n`
+     - Test with `curl -N http://localhost:8000/chat/stream`
+
+KEY CONCEPTS
+  - HyDE: embedding a hypothetical answer vs a question (asymmetric retrieval)
+  - Sliding window memory vs summary memory vs vector memory
+  - SSE vs WebSocket: when SSE is enough (unidirectional streaming)
+  - Token counting: tiktoken for OpenAI-compatible models, manual for Ollama
+
+DELIVERABLE
+  `/chat` supports `session_id` for multi-turn. `/chat/stream` streams tokens.
+  Test HyDE with "what are some good remote Python jobs?" and compare
+  retrieved postings vs without HyDE.
+
+================================================================================
+WEEK 7 — RAG: Evaluation with RAGAS
+================================================================================
+
+GOAL: Build a systematic evaluation harness using RAGAS so you can measure
+      whether your retrieval and generation changes actually improve quality.
+      Without evaluation, you're guessing.
+
+WHAT YOU LEARN
+  - RAGAS: the standard RAG evaluation framework
+  - The 4 core RAG metrics: faithfulness, answer relevancy, context recall,
+    context precision
+  - How to create a ground-truth test set (golden dataset)
+  - Evaluation-driven development: change retrieval → measure → decide
+
+TASKS
+  1. Create a golden evaluation dataset in `tests/eval/golden_dataset.json`:
+     20 question/answer/context triplets hand-written from real postings.
+     Format: [{"question": "...", "ground_truth": "...", "contexts": [...]}]
+     Mix: factual queries, skill queries, salary queries, remote queries.
+
+  2. Install RAGAS: `pip install ragas`
+     Configure it to use Ollama as judge LLM (ragas supports local LLMs via
+     LangChain Ollama wrapper).
+
+  3. Write `tests/eval/test_rag_quality.py`:
+       - Load golden dataset
+       - For each question: call retriever → get contexts, call generator → get answer
+       - Assemble RAGAS Dataset object
+       - Run: evaluate(dataset, metrics=[faithfulness, answer_relevancy,
+                                          context_recall, context_precision])
+       - Assert: faithfulness > 0.7, answer_relevancy > 0.6
+       - Write scores to `tests/eval/results/{timestamp}.json`
+
+  4. Run evaluation for all 3 retrieval modes (dense, sparse, hybrid) and
+     record which wins on each metric.
+
+  5. Track score history: add a simple `tests/eval/compare_runs.py` that
+     prints a table of the last 5 evaluation runs.
+
+KEY CONCEPTS
+  - Faithfulness: does the answer contradict the retrieved context?
+  - Answer relevancy: does the answer actually address the question?
+  - Context recall: did retrieval fetch the docs needed to answer?
+  - Context precision: are the retrieved docs relevant (no noise)?
+  - Why you need all 4: each catches different failure modes
+
+DELIVERABLE
+  `tests/eval/` directory with golden dataset + RAGAS test suite.
+  First baseline scores recorded in `results/`. Confirmed hybrid search
+  outperforms dense-only on at least 2 of 4 metrics.
+
+================================================================================
+WEEK 8 — RAG: Agentic RAG + ETL Schema Evolution
+================================================================================
+
+GOAL: Final week ties everything together. Add an agent that can decide
+      WHICH retrieval strategy to use per query. Also handle schema evolution
+      in the ETL — a real pain point ignored by most tutorials.
+
+WHAT YOU LEARN
+  - Agentic RAG: routing, tool use, multi-step reasoning
+  - LlamaIndex agents: ReActAgent, query engines as tools
+  - Schema evolution in ClickHouse: ALTER TABLE ADD COLUMN semantics
+  - dbt snapshots: slowly changing dimensions (SCD Type 2) for company data
+
+TASKS (RAG — Agentic Router)
+  1. Create a `RouterQueryEngine` using LlamaIndex that has 3 tools:
+       - AnalyticsTool: routes to ClickHouse for trend/salary/company questions
+       - SemanticTool: routes to pgvector hybrid search for job-finding queries
+       - ProfileTool: routes to user profile matching
+
+  2. Use an LLM-based selector (Ollama) to pick the right tool based on query.
+     Add fallback: if selector fails, default to SemanticTool.
+
+  3. Update `/chat` to use the RouterQueryEngine instead of the hardcoded
+     retriever+generator pipeline.
+
+  4. Add a `reasoning_trace` field to the chat response showing which tool
+     was selected and why (great for debugging).
+
+TASKS (ETL — Schema Evolution)
+  5. Simulate a new field arriving from HH.ru: add `employment_type` (full-time,
+     part-time, contract) to `JobPosting` schema with Optional[str] default None.
+
+  6. Write the migration:
+     - `migrations/clickhouse/003_add_employment_type.sql`
+     - ALTER TABLE stg_postings ADD COLUMN employment_type Nullable(String)
+     - Verify migrate.py picks it up and runs it idempotently
+
+  7. Add a dbt snapshot for dim_companies (SCD Type 2):
+     - Track when a company changes its average salary or posting volume
+     - `dbt/snapshots/snap_companies.sql` using strategy: timestamp
+
+  8. Write one RAGAS evaluation run using the new RouterQueryEngine and compare
+     scores to Week 7 baseline. Document findings in LEARNING.md.
+
+KEY CONCEPTS
+  - Agentic RAG vs fixed pipeline: when routing adds value vs adds latency
+  - Tool selection: LLM-based vs rule-based vs embedding-based routing
+  - Schema evolution: backwards compatibility in ClickHouse (Nullable columns)
+  - SCD Type 2: why you want history, not just current state, for dimensions
+
+DELIVERABLE
+  `/chat` uses RouterQueryEngine. RAGAS evaluation for agentic mode recorded.
+  `migrations/clickhouse/003_add_employment_type.sql` runs cleanly.
+  `dbt/snapshots/snap_companies.sql` exists and passes `dbt snapshot`.
+
+================================================================================
+SUMMARY TABLE
+================================================================================
+
+  Week | Focus               | Key Deliverable
+  -----|---------------------|------------------------------------------------
+   1   | ETL Incremental     | Watermark pattern, idempotent inserts, XCom
+   2   | ETL Data Quality    | GE suite, dag_quality.py, fail-fast gate
+   3   | DAG TaskFlow        | @task rewrite, MinIO raw storage wired up
+   4   | DAG Sensors/Tests   | Dataset API scheduling, DAG unit tests
+   5   | RAG Hybrid Search   | BM25 + pgvector RRF, cross-encoder re-ranker
+   6   | RAG HyDE + Stream   | HyDE retrieval, session memory, SSE streaming
+   7   | RAG Evaluation      | RAGAS suite, golden dataset, score tracking
+   8   | Agentic + Evolution | RouterQueryEngine, schema migration, dbt snapshot
+
+================================================================================
+LEARNING RESOURCES (per week)
+================================================================================
+
+WEEK 1-2 (ETL fundamentals)
+  - "Fundamentals of Data Engineering" — Joe Reis & Matt Housley (Ch. 8-9)
+  - ClickHouse docs: ReplacingMergeTree, FINAL keyword
+  - Great Expectations docs: "How to validate data" tutorial
+
+WEEK 3-4 (Airflow advanced)
+  - Airflow docs: "TaskFlow API" and "Dynamic Task Mapping" guides
+  - Airflow docs: "Dataset scheduling" (2.4+)
+  - "Data Pipelines with Apache Airflow" — Bas Harenslak & Julian de Ruiter
+
+WEEK 5-6 (RAG retrieval)
+  - "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks" (2020 paper)
+  - "Precise Zero-Shot Dense Retrieval without Relevance Labels" (HyDE paper)
+  - LlamaIndex docs: "Hybrid Retrieval", "Streaming"
+  - sentence-transformers docs: "Cross-Encoders" section
+
+WEEK 7-8 (RAG evaluation + agents)
+  - RAGAS docs: "Get Started" + "Metrics Explained"
+  - "Building RAG-based LLM Applications for Production" (Anyscale blog)
+  - LlamaIndex docs: "RouterQueryEngine", "ReActAgent"
+  - dbt docs: "Snapshots" guide
+
+================================================================================
+HOW TO USE THIS ROADMAP
+================================================================================
+
+  1. Each week: read the KEY CONCEPTS first (30 min theory), then code.
+  2. Commit your work at end of each task — not just end of week.
+  3. Write a 2-3 sentence entry in LEARNING.md for every "aha" moment.
+  4. Don't skip Week 7 (evaluation) — it's the week most people skip and
+     the one that separates serious RAG work from vibes-based engineering.
+  5. If a week takes longer, take longer. The order matters; the dates don't.
+
+================================================================================
